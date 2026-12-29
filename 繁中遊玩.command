@@ -20,6 +20,7 @@ fi
 for quarantined_file in \
   "$script_dir/繁中遊玩.command" \
   "$script_dir/繁中遊玩（英文物品）.command" \
+  "$script_dir/繁中遊玩（日文覆蓋）.command" \
   "$script_dir/還原並啟動.command" \
   "$script_dir/更新工具.command" \
   "$script_dir/runtime/node" \
