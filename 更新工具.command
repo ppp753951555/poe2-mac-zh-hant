@@ -23,11 +23,12 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
-# 解除本工具 5 個會被執行的檔案的下載隔離標記（明確路徑、非遞迴、失敗一律略過）。
+# 解除本工具 6 個會被執行的檔案的下載隔離標記（明確路徑、非遞迴、失敗一律略過）。
 clear_quarantine() {
   local f
   for f in \
     "$script_dir/繁中遊玩.command" \
+    "$script_dir/繁中遊玩（英文物品）.command" \
     "$script_dir/還原並啟動.command" \
     "$script_dir/更新工具.command" \
     "$script_dir/runtime/node" \
@@ -124,12 +125,12 @@ main() {
 
   # 驗證：必要檔案與執行權限
   local rel
-  for rel in 繁中遊玩.command 還原並啟動.command apply.mjs runtime/node lib/ggpk-fileops; do
+  for rel in 繁中遊玩.command 繁中遊玩（英文物品）.command 還原並啟動.command apply.mjs runtime/node lib/ggpk-fileops; do
     if [[ ! -f "$root/$rel" || -L "$root/$rel" ]]; then
       bad_download "缺少 $rel"; return 1
     fi
   done
-  for rel in 繁中遊玩.command 還原並啟動.command runtime/node lib/ggpk-fileops; do
+  for rel in 繁中遊玩.command 繁中遊玩（英文物品）.command 還原並啟動.command runtime/node lib/ggpk-fileops; do
     if [[ ! -x "$root/$rel" ]]; then
       bad_download "$rel 沒有執行權限"; return 1
     fi
@@ -221,7 +222,7 @@ main() {
   done
 
   clear_quarantine
-  print -- "已更新到 $version。之後照常雙擊「繁中遊玩.command」。"
+  print -- "已更新到 $version。請雙擊「繁中遊玩.command」或「繁中遊玩（英文物品）.command」。"
   return 0
 }
 

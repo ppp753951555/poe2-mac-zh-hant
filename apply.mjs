@@ -8,7 +8,11 @@ import { fileURLToPath } from 'node:url';
 import { decompressUnsafe } from './lib/ooz-wasm/index.js';
 import { putTraditionalChineseInSegment } from './lib/csd.mjs';
 
+const version = 'v1.0.4';
 const englishLocale = 'en-US';
+// English filters match base types, classes and explicit mod names. Words also supplies rare/unique names.
+const itemNameTables = new Set(['baseitemtypes', 'itemclasses', 'mods', 'words']
+  .map(name => `data/balance/${name}.datcl64`));
 const gameApp = 'Path of Exile 2.app';
 const defaultGameDirectory = join(homedir(), 'Library/Application Support/Path of Exile 2');
 const fileOperations = fileURLToPath(new URL('./lib/ggpk-fileops', import.meta.url));
@@ -539,7 +543,7 @@ function hasLegacyJapaneseRedirect(index) {
   });
 }
 
-function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
+function planArchive(path, prepareChanges, rejectLegacyPatch = false, profile = 'default') {
   return withArchive(path, revision => {
     const index = loadIndex();
     const digest = storedDigest(index.indexRecord).toString('hex');
@@ -561,6 +565,7 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
 
     const payloads = new Map();
     const skipped = [];
+    const preserved = new Map();
     let tables = 0;
     let imageResources = 0;
     let redirects = 0;
@@ -570,6 +575,13 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
       const oldPointer = index.files.subarray(targetOffset + 8, targetOffset + 20);
       const newPointer = index.files.subarray(sourceOffset + 8, sourceOffset + 20);
       const alreadyRedirected = oldPointer.equals(newPointer);
+      if (profile === 'english-items' && itemNameTables.has(target)) {
+        if (alreadyRedirected) throw new Error(`${target} 已被繁中覆蓋，請先還原再套用英文物品版。`);
+        const original = readIndexedAsset(index, targetOffset, payloads);
+        tableLayout(original);
+        preserved.set(target, createHash('sha256').update(original).digest('hex'));
+        continue;
+      }
       const translation = readIndexedAsset(index, sourceOffset, payloads);
       if (isTable) {
         if (alreadyRedirected) {
@@ -588,6 +600,9 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
         newPointer.copy(oldPointer);
         markChanged(index.files, targetOffset + 8, 12);
       }
+    }
+    if (profile === 'english-items' && preserved.size !== itemNameTables.size) {
+      throw new Error('找不到完整的英文物品資料表，已停止套用。');
     }
     payloads.clear();
 
@@ -651,7 +666,7 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
     }
     return {
       revision, digest, rootDigest, changes, redirects, descriptionChanges, localized, fallback, unmatched,
-      tables, imageResources, descriptions: descriptions.length, skipped,
+      tables, imageResources, descriptions: descriptions.length, skipped, profile, preserved,
     };
   });
 }
@@ -823,7 +838,7 @@ function matchesSnapshot(entry, snapshot) {
 
 function storeReceipt(backup, build, locale, original, localizedPath, localized) {
   const receipt = {
-    format: 2, build, locale, created: Date.now(),
+    format: 2, build, locale, profile: localized.profile, created: Date.now(),
     original: describeSnapshot(backup, original),
     localized: describeSnapshot(localizedPath, localized),
   };
@@ -947,10 +962,11 @@ function applyChanges(directory, active, build, plan, originalLocale) {
     writeStagedRecords(staged, plan, plan.changes);
 
     console.log('重新讀取工作副本，核對繁中資源與 GGPK 索引。');
-    verified = planArchive(staged, false);
+    verified = planArchive(staged, false, false, plan.profile);
     if (verified.redirects > 0 || verified.descriptionChanges > 0 || verified.digest === plan.digest ||
         verified.tables !== plan.tables || verified.imageResources !== plan.imageResources ||
         verified.descriptions !== plan.descriptions || verified.localized !== plan.localized ||
+        [...plan.preserved].some(([path, digest]) => verified.preserved.get(path) !== digest) ||
         verified.skipped.join('\n') !== plan.skipped.join('\n')) {
       throw new Error('工作副本的讀回驗證失敗');
     }
@@ -1011,17 +1027,25 @@ function main(args) {
   let folder = defaultGameDirectory;
   let mode = 'apply';
   let launch = true;
+  let profile = 'default';
   for (let position = 0; position < args.length; position++) {
     const argument = args[position];
+    if (argument === '--version') {
+      console.log(version);
+      return;
+    }
     if (argument === '--help' || argument === '-h') {
-      console.log('PoE 2 一鍵繁中\n官方更新完成並關閉遊戲後，執行「繁中遊玩.command」。\n' +
+      console.log(`PoE 2 一鍵繁中 ${version}\n官方更新完成並關閉遊戲後，執行「繁中遊玩.command」或「繁中遊玩（英文物品）.command」。\n` +
         '要換回套用前的版本，執行「還原並啟動.command」。\n' +
+        '--english-items  保留英文物品名稱、分類與詞綴名稱\n' +
         '--check  只檢查 GGPK 語系套用狀態\n--no-launch  切換後停在終端機\n' +
         '--game-dir PATH  指定含有 Path of Exile 2.app 和 Content.ggpk 的目錄');
       return;
     }
     if (['--play', '--restore', '--check'].includes(argument)) {
       mode = argument.slice(2);
+    } else if (argument === '--english-items') {
+      profile = 'english-items';
     } else if (argument === '--no-launch') {
       launch = false;
     } else if (argument === '--game-dir' && args[position + 1] && !args[position + 1].startsWith('--')) {
@@ -1036,6 +1060,7 @@ function main(args) {
   const active = join(directory, 'Content.ggpk');
   if (mode !== 'check') assertGameClosed(directory);
 
+  if (profile === 'english-items' && mode !== 'restore') console.log('英文物品模式（介面與詞綴說明繁中）。');
   let previousReceipt;
   if (mode !== 'check') {
     const current = fingerprint(active);
@@ -1051,7 +1076,8 @@ function main(args) {
       return;
     }
     previousReceipt = found?.receipt;
-    if (found?.receipt.format === 2) {
+    // v1.0.3 receipts have no profile. Switching profiles must start from the original GGPK.
+    if (found?.receipt.format === 2 && (found.receipt.profile ?? 'default') === profile) {
       if (found.original && revisionAt(join(directory, found.receipt.localized.name))) {
         switchSnapshot(directory, active, build, current, found.receipt.original, found.receipt.localized);
         removeSupersededBackups(directory, found.receipt.original.name);
@@ -1076,7 +1102,7 @@ function main(args) {
   }
 
   console.log(`正在檢查 PoE 2 ${build} 的 GGPK 和語系表。`);
-  const plan = planArchive(active, mode !== 'check', mode !== 'check' && !previousReceipt);
+  const plan = planArchive(active, mode !== 'check', mode !== 'check' && !previousReceipt, profile);
   if (previousReceipt && !matchesSnapshot(plan, previousReceipt.original)) {
     throw new Error('準備套用時 GGPK 已變動。請確認遊戲與工具皆已關閉，再重新執行。');
   }
