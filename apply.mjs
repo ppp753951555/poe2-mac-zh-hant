@@ -8,7 +8,11 @@ import { fileURLToPath } from 'node:url';
 import { decompressUnsafe } from './lib/ooz-wasm/index.js';
 import { putTraditionalChineseInSegment } from './lib/csd.mjs';
 
-const englishLocale = 'en-US';
+const version = 'v1.0.4';
+const japaneseLocale = 'ja-JP';
+// English filters match base types, classes and explicit mod names. Words also supplies rare/unique names.
+const itemNameTables = new Set(['baseitemtypes', 'itemclasses', 'mods', 'words']
+  .map(name => `data/balance/${name}.datcl64`));
 const gameApp = 'Path of Exile 2.app';
 const defaultGameDirectory = join(homedir(), 'Library/Application Support/Path of Exile 2');
 const fileOperations = fileURLToPath(new URL('./lib/ggpk-fileops', import.meta.url));
@@ -462,7 +466,7 @@ function verifyPayloadDigest(record) {
   if (!digest.digest().equals(storedDigest(record))) throw new Error(`Bad payload SHA-256 for ${record.name}`);
 }
 
-function localizedPaths(index) {
+function localizedPaths(index, japanese) {
   const available = new Set();
   const traditional = new Set();
   const descriptions = new Set();
@@ -482,7 +486,7 @@ function localizedPaths(index) {
   const pairs = [];
   let unmatched = 0;
   for (const source of [...traditional].sort()) {
-    const target = source.replace(traditionalFolder, '/');
+    const target = source.replace(traditionalFolder, japanese ? '/japanese/' : '/');
     const isTable = source.endsWith('.datcl64');
     const sourceImage = source.replace(/\.header$/, '');
     const targetImage = target.replace(/\.header$/, '');
@@ -501,7 +505,7 @@ function localizedPaths(index) {
     pairs.push({ target, source, isTable });
   }
   if (!pairs.some(pair => pair.isTable) || descriptions.size === 0) {
-    throw new Error('找不到可配對的 Mac 英文與繁中資料表或共用說明檔');
+    throw new Error('找不到可配對的 Mac 語系資料表或共用說明檔');
   }
   return { pairs, descriptions: [...descriptions].sort(), unmatched };
 }
@@ -539,7 +543,7 @@ function hasLegacyJapaneseRedirect(index) {
   });
 }
 
-function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
+function planArchive(path, prepareChanges, rejectLegacyPatch = false, profile = 'default') {
   return withArchive(path, revision => {
     const index = loadIndex();
     const digest = storedDigest(index.indexRecord).toString('hex');
@@ -547,7 +551,8 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
     if (rejectLegacyPatch && hasLegacyJapaneseRedirect(index)) {
       throw new Error('偵測到舊版日文覆蓋，但缺少可驗證的還原紀錄。請用官方啟動器修復原始 GGPK 後再套用。');
     }
-    const { pairs, descriptions, unmatched } = localizedPaths(index);
+    const japanese = profile === 'japanese';
+    const { pairs, descriptions, unmatched } = localizedPaths(index, japanese);
     const locations = locateAssets(index, [...pairs.flatMap(({ source, target }) => [source, target]), ...descriptions]);
     const chunkSize = readPack(60, index.indexRecord.dataOffset).readUInt32LE(40);
     const changedChunks = new Set();
@@ -561,6 +566,7 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
 
     const payloads = new Map();
     const skipped = [];
+    const preserved = new Map();
     let tables = 0;
     let imageResources = 0;
     let redirects = 0;
@@ -570,6 +576,7 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
       const oldPointer = index.files.subarray(targetOffset + 8, targetOffset + 20);
       const newPointer = index.files.subarray(sourceOffset + 8, sourceOffset + 20);
       const alreadyRedirected = oldPointer.equals(newPointer);
+      if (profile === 'english-items' && itemNameTables.has(target)) continue;
       const translation = readIndexedAsset(index, sourceOffset, payloads);
       if (isTable) {
         if (alreadyRedirected) {
@@ -587,6 +594,23 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
       if (prepareChanges) {
         newPointer.copy(oldPointer);
         markChanged(index.files, targetOffset + 8, 12);
+      }
+    }
+    // Both optional modes rely on the original English tables for item filters.
+    if (profile === 'english-items' || japanese) {
+      const english = locateAssets(index, [...itemNameTables]);
+      for (const [path, cursor] of english) {
+        const target = japanese ? 'data/balance/japanese/' + basename(path) : path;
+        const source = 'data/balance' + traditionalFolder + basename(path);
+        if (!locations.has(target) || !locations.has(source) || skipped.includes(target)) {
+          throw new Error(`無法配對物品資料表 ${target}`);
+        }
+        const original = readIndexedAsset(index, cursor, payloads);
+        if (original.equals(readIndexedAsset(index, locations.get(source), payloads))) {
+          throw new Error(`${path} 已被繁中覆蓋，請先還原再套用。`);
+        }
+        tableLayout(original);
+        preserved.set(path, createHash('sha256').update(original).digest('hex'));
       }
     }
     payloads.clear();
@@ -621,7 +645,7 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
         const start = index.files.readUInt32LE(cursor + 12);
         const end = start + index.files.readUInt32LE(cursor + 16);
         const asset = payload.subarray(start, end);
-        const { data, statistics } = putTraditionalChineseInSegment(asset, description);
+        const { data, statistics } = putTraditionalChineseInSegment(asset, description, japanese ? 'Japanese' : null);
         localized += statistics.withTraditional;
         fallback += statistics.fallback;
         if (statistics.changed === 0) {
@@ -651,7 +675,7 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
     }
     return {
       revision, digest, rootDigest, changes, redirects, descriptionChanges, localized, fallback, unmatched,
-      tables, imageResources, descriptions: descriptions.length, skipped,
+      tables, imageResources, descriptions: descriptions.length, skipped, profile, preserved,
     };
   });
 }
@@ -823,7 +847,7 @@ function matchesSnapshot(entry, snapshot) {
 
 function storeReceipt(backup, build, locale, original, localizedPath, localized) {
   const receipt = {
-    format: 2, build, locale, created: Date.now(),
+    format: 2, build, locale, profile: localized.profile, created: Date.now(),
     original: describeSnapshot(backup, original),
     localized: describeSnapshot(localizedPath, localized),
   };
@@ -947,10 +971,11 @@ function applyChanges(directory, active, build, plan, originalLocale) {
     writeStagedRecords(staged, plan, plan.changes);
 
     console.log('重新讀取工作副本，核對繁中資源與 GGPK 索引。');
-    verified = planArchive(staged, false);
+    verified = planArchive(staged, false, false, plan.profile);
     if (verified.redirects > 0 || verified.descriptionChanges > 0 || verified.digest === plan.digest ||
         verified.tables !== plan.tables || verified.imageResources !== plan.imageResources ||
         verified.descriptions !== plan.descriptions || verified.localized !== plan.localized ||
+        [...plan.preserved].some(([path, digest]) => verified.preserved.get(path) !== digest) ||
         verified.skipped.join('\n') !== plan.skipped.join('\n')) {
       throw new Error('工作副本的讀回驗證失敗');
     }
@@ -1011,17 +1036,28 @@ function main(args) {
   let folder = defaultGameDirectory;
   let mode = 'apply';
   let launch = true;
+  let profile = 'default';
   for (let position = 0; position < args.length; position++) {
     const argument = args[position];
+    if (argument === '--version') {
+      console.log(version);
+      return;
+    }
     if (argument === '--help' || argument === '-h') {
-      console.log('PoE 2 一鍵繁中\n官方更新完成並關閉遊戲後，執行「繁中遊玩.command」。\n' +
+      console.log(`PoE 2 一鍵繁中 ${version}\n官方更新完成並關閉遊戲後，選擇「繁中遊玩」、「繁中遊玩（英文物品）」或「繁中遊玩（日文覆蓋）」。\n` +
         '要換回套用前的版本，執行「還原並啟動.command」。\n' +
+        '--english-items  保留英文物品名稱、分類與詞綴名稱\n' +
+        '--japanese  將繁中套用至日文語系，保留英文資料表\n' +
         '--check  只檢查 GGPK 語系套用狀態\n--no-launch  切換後停在終端機\n' +
         '--game-dir PATH  指定含有 Path of Exile 2.app 和 Content.ggpk 的目錄');
       return;
     }
     if (['--play', '--restore', '--check'].includes(argument)) {
       mode = argument.slice(2);
+    } else if (argument === '--english-items' || argument === '--japanese') {
+      const requested = argument.slice(2);
+      if (profile !== 'default' && profile !== requested) throw new Error('--english-items 和 --japanese 不能同時使用');
+      profile = requested;
     } else if (argument === '--no-launch') {
       launch = false;
     } else if (argument === '--game-dir' && args[position + 1] && !args[position + 1].startsWith('--')) {
@@ -1036,6 +1072,10 @@ function main(args) {
   const active = join(directory, 'Content.ggpk');
   if (mode !== 'check') assertGameClosed(directory);
 
+  const locale = profile === 'japanese' ? japaneseLocale : 'en-US';
+  const language = profile === 'japanese' ? '日文' : '英文';
+  if (profile === 'japanese' && mode !== 'restore') console.log('日文覆蓋模式（繁中物品名稱，保留英文資料表）。');
+  if (profile === 'english-items' && mode !== 'restore') console.log('英文物品模式（介面與詞綴說明繁中）。');
   let previousReceipt;
   if (mode !== 'check') {
     const current = fingerprint(active);
@@ -1051,18 +1091,19 @@ function main(args) {
       return;
     }
     previousReceipt = found?.receipt;
-    if (found?.receipt.format === 2) {
+    // v1.0.3 receipts have no profile. Switching profiles must start from the original GGPK.
+    if (found?.receipt.format === 2 && (found.receipt.profile ?? 'default') === profile) {
       if (found.original && revisionAt(join(directory, found.receipt.localized.name))) {
         switchSnapshot(directory, active, build, current, found.receipt.original, found.receipt.localized);
         removeSupersededBackups(directory, found.receipt.original.name);
         console.log('已換上這個版本先前驗證的繁中 GGPK。');
-        if (mode === 'play' && launch) launchGame(directory, englishLocale, true);
+        if (mode === 'play' && launch) launchGame(directory, locale, true);
         return;
       }
       if (found.localized) {
         removeSupersededBackups(directory, found.receipt.original.name);
         console.log('目前的 GGPK 已是這個版本的繁中版。');
-        if (mode === 'play' && launch) launchGame(directory, englishLocale, true);
+        if (mode === 'play' && launch) launchGame(directory, locale, true);
         return;
       }
     }
@@ -1076,29 +1117,29 @@ function main(args) {
   }
 
   console.log(`正在檢查 PoE 2 ${build} 的 GGPK 和語系表。`);
-  const plan = planArchive(active, mode !== 'check', mode !== 'check' && !previousReceipt);
+  const plan = planArchive(active, mode !== 'check', mode !== 'check' && !previousReceipt, profile);
   if (previousReceipt && !matchesSnapshot(plan, previousReceipt.original)) {
     throw new Error('準備套用時 GGPK 已變動。請確認遊戲與工具皆已關閉，再重新執行。');
   }
   unchanged(active, plan.revision);
   const coverage = `${plan.tables} 張文字表、${plan.imageResources} 個圖片資源、${plan.descriptions} 個說明檔，含 ${plan.localized} 段官方繁中說明。`;
   if (plan.skipped.length > 0) console.warn(`以下資料表的語系版本結構不同，已跳過\n${plan.skipped.join('\n')}`);
-  if (plan.unmatched > 0) console.log(`${plan.unmatched} 個繁中資源在此版本找不到完整的英文配對。`);
+  if (plan.unmatched > 0) console.log(`${plan.unmatched} 個繁中資源在此版本找不到完整的${language}配對。`);
   if (plan.redirects === 0 && plan.descriptionChanges === 0) {
-    console.log(`英文語系已套用繁中。已驗證 ${coverage}`);
-    if (mode === 'play' && launch) launchGame(directory, englishLocale, true);
+    console.log(`${language}語系已套用繁中。已驗證 ${coverage}`);
+    if (mode === 'play' && launch) launchGame(directory, locale, true);
     return;
   }
   if (mode === 'check') {
     console.log(`已驗證 ${coverage}`);
-    console.log(`待重導 ${plan.redirects} 個英文資源，並更新 ${plan.descriptionChanges} 個共用說明檔。`);
+    console.log(`待重導 ${plan.redirects} 個${language}資源，並更新 ${plan.descriptionChanges} 個共用說明檔。`);
     return;
   }
   const digest = applyChanges(directory, active, build, plan, previousReceipt?.locale ?? readOriginalLanguage(directory));
-  console.log(`繁中已套用到英文語系。已驗證 ${coverage}`);
+  console.log(`繁中已套用到${language}語系。已驗證 ${coverage}`);
   if (plan.fallback > 0) console.log(`官方包內有 ${plan.fallback} 段共用說明缺少繁中譯文。`);
   console.log(`新版索引 SHA-256 ${digest}`);
-  if (mode === 'play' && launch) launchGame(directory, englishLocale, true);
+  if (mode === 'play' && launch) launchGame(directory, locale, true);
 }
 
 try {

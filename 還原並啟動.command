@@ -19,6 +19,8 @@ fi
 # 免得它們各自再被 macOS 擋一次。只處理下列明確檔案、不遞迴；失敗一律略過。
 for quarantined_file in \
   "$script_dir/繁中遊玩.command" \
+  "$script_dir/繁中遊玩（英文物品）.command" \
+  "$script_dir/繁中遊玩（日文覆蓋）.command" \
   "$script_dir/還原並啟動.command" \
   "$script_dir/更新工具.command" \
   "$script_dir/runtime/node" \
